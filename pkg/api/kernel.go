@@ -6,7 +6,7 @@ import (
 	"io"
 	"net/http"
 
-	"github.com/aws/aws-sdk-go/service/s3/s3manager"
+	"github.com/aws/aws-sdk-go-v2/feature/s3/transfermanager"
 	"github.com/spf13/afero"
 )
 
@@ -32,11 +32,11 @@ func (k Kernel) HasMD5() bool {
 	return false
 }
 
-func (k Kernel) DownloadMD5(ctx context.Context, target *afero.File, c *http.Client, s3downloader *s3manager.Downloader) (string, error) {
+func (k Kernel) DownloadMD5(ctx context.Context, target *afero.File, c *http.Client, s3downloader *transfermanager.Client) (string, error) {
 	return "", nil
 }
 
-func (k Kernel) Download(ctx context.Context, target afero.File, c *http.Client, s3downloader *s3manager.Downloader) (int64, error) {
+func (k Kernel) Download(ctx context.Context, target afero.File, c *http.Client, s3downloader *transfermanager.Client) (int64, error) {
 	req, err := http.NewRequest(http.MethodGet, k.URL, nil)
 	if err != nil {
 		return 0, fmt.Errorf("unable to create get request:%w", err)

@@ -11,12 +11,11 @@ import (
 	"strings"
 	"time"
 
-	"github.com/aws/aws-sdk-go/aws"
-	"github.com/aws/aws-sdk-go/aws/client"
-	"github.com/aws/aws-sdk-go/aws/credentials"
-	"github.com/aws/aws-sdk-go/aws/session"
-	"github.com/aws/aws-sdk-go/service/s3"
-	"github.com/aws/aws-sdk-go/service/s3/s3manager"
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/aws/retry"
+	"github.com/aws/aws-sdk-go-v2/feature/s3/transfermanager"
+	tmtypes "github.com/aws/aws-sdk-go-v2/feature/s3/transfermanager/types"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
 	apiclient "github.com/metal-stack/api/go/client"
 	apiv2 "github.com/metal-stack/api/go/metalstack/api/v2"
 
@@ -204,23 +203,11 @@ func run() error {
 	kernelCollector := metrics.MustKernelMetrics(logger.WithGroup("metrics"), c.GetKernelRootPath())
 	bootImageCollector := metrics.MustBootImageMetrics(logger.WithGroup("metrics"), c.GetBootImageRootPath())
 
-	dummyRegion := "dummy" // we don't use AWS S3, we don't need a proper region
-	ss, err := session.NewSession(&aws.Config{
-		Endpoint:    &c.ImageStore,
-		Region:      &dummyRegion,
-		Credentials: credentials.AnonymousCredentials,
-		Retryer: client.DefaultRetryer{
-			NumMaxRetries: 3,
-			MinRetryDelay: 10 * time.Second,
-		},
+	s3Client := newS3Client(c.ImageStore)
+	s3Downloader := transfermanager.New(s3Client, func(o *transfermanager.Options) {
+		// ranged gets work for every object, also for those which were not uploaded with multipart
+		o.GetObjectType = tmtypes.GetObjectRanges
 	})
-	if err != nil {
-		logger.Error("cannot create s3 client", "error", err)
-		return err
-	}
-
-	s3Client := s3.New(ss)
-	s3Downloader := s3manager.NewDownloader(ss)
 
 	lister = synclister.NewSyncLister(logger.WithGroup("sync-lister"), mc, s3Client, imageCollector, c, stop)
 
@@ -442,4 +429,33 @@ func runSync(c *api.Config) error {
 	}
 
 	return nil
+}
+
+func newS3Client(endpoint string) *s3.Client {
+	if !strings.Contains(endpoint, "://") {
+		endpoint = "https://" + endpoint
+	}
+
+	return s3.New(s3.Options{
+		BaseEndpoint: &endpoint,
+		Region:       "dummy", // we don't use AWS S3, we don't need a proper region
+		Credentials:  aws.AnonymousCredentials{},
+		// the image store is not necessarily AWS S3, only calculate and validate checksums when required
+		RequestChecksumCalculation: aws.RequestChecksumCalculationWhenRequired,
+		ResponseChecksumValidation: aws.ResponseChecksumValidationWhenRequired,
+		Retryer: retry.NewStandard(func(o *retry.StandardOptions) {
+			o.MaxAttempts = 4 // initial attempt + 3 retries
+			o.Backoff = exponentialBackoff{minDelay: 10 * time.Second, maxDelay: 5 * time.Minute}
+		}),
+	})
+}
+
+type exponentialBackoff struct {
+	minDelay time.Duration
+	maxDelay time.Duration
+}
+
+func (b exponentialBackoff) BackoffDelay(attempt int, _ error) (time.Duration, error) {
+	delay := b.minDelay << min(max(attempt-1, 0), 10)
+	return min(delay, b.maxDelay), nil
 }

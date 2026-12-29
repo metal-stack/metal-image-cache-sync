@@ -8,9 +8,10 @@ import (
 	"strings"
 
 	"github.com/Masterminds/semver/v3"
-	"github.com/aws/aws-sdk-go/aws"
-	"github.com/aws/aws-sdk-go/service/s3"
-	"github.com/aws/aws-sdk-go/service/s3/s3manager"
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/feature/s3/transfermanager"
+	tmtypes "github.com/aws/aws-sdk-go-v2/feature/s3/transfermanager/types"
+	s3types "github.com/aws/aws-sdk-go-v2/service/s3/types"
 	apiv2 "github.com/metal-stack/api/go/metalstack/api/v2"
 	"github.com/spf13/afero"
 )
@@ -19,8 +20,8 @@ type OS struct {
 	Name       string
 	Version    *semver.Version
 	ApiRef     *apiv2.Image
-	ImageRef   s3.Object
-	MD5Ref     s3.Object
+	ImageRef   s3types.Object
+	MD5Ref     s3types.Object
 	BucketKey  string
 	BucketName string
 }
@@ -62,11 +63,12 @@ func (o *OS) HasMD5() bool {
 	return true
 }
 
-func (o *OS) DownloadMD5(ctx context.Context, target *afero.File, c *http.Client, s3downloader *s3manager.Downloader) (string, error) {
+func (o *OS) DownloadMD5(ctx context.Context, target *afero.File, c *http.Client, s3downloader *transfermanager.Client) (string, error) {
 	if target != nil {
-		_, err := s3downloader.DownloadWithContext(ctx, *target, &s3.GetObjectInput{
-			Bucket: &o.BucketName,
-			Key:    o.MD5Ref.Key,
+		_, err := s3downloader.DownloadObject(ctx, &transfermanager.DownloadObjectInput{
+			Bucket:   &o.BucketName,
+			Key:      o.MD5Ref.Key,
+			WriterAt: *target,
 		})
 		if err != nil {
 			return "", fmt.Errorf("error downloading checksum of image: %s error:%w", o.BucketKey, err)
@@ -74,10 +76,11 @@ func (o *OS) DownloadMD5(ctx context.Context, target *afero.File, c *http.Client
 		return "", nil
 	}
 
-	buff := &aws.WriteAtBuffer{}
-	_, err := s3downloader.DownloadWithContext(ctx, buff, &s3.GetObjectInput{
-		Bucket: &o.BucketName,
-		Key:    o.MD5Ref.Key,
+	buff := tmtypes.NewWriteAtBuffer(nil)
+	_, err := s3downloader.DownloadObject(ctx, &transfermanager.DownloadObjectInput{
+		Bucket:   &o.BucketName,
+		Key:      o.MD5Ref.Key,
+		WriterAt: buff,
 	})
 	if err != nil {
 		return "", fmt.Errorf("error downloading checksum of image: %s error:%w", o.BucketKey, err)
@@ -91,14 +94,15 @@ func (o *OS) DownloadMD5(ctx context.Context, target *afero.File, c *http.Client
 	return parts[0], nil
 }
 
-func (o *OS) Download(ctx context.Context, target afero.File, c *http.Client, s3downloader *s3manager.Downloader) (int64, error) {
-	n, err := s3downloader.DownloadWithContext(ctx, target, &s3.GetObjectInput{
-		Bucket: &o.BucketName,
-		Key:    &o.BucketKey,
+func (o *OS) Download(ctx context.Context, target afero.File, c *http.Client, s3downloader *transfermanager.Client) (int64, error) {
+	out, err := s3downloader.DownloadObject(ctx, &transfermanager.DownloadObjectInput{
+		Bucket:   &o.BucketName,
+		Key:      &o.BucketKey,
+		WriterAt: target,
 	})
 	if err != nil {
 		return 0, fmt.Errorf("image download error:%w", err)
 	}
 
-	return n, nil
+	return aws.ToInt64(out.ContentLength), nil
 }

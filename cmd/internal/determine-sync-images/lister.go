@@ -11,12 +11,15 @@ import (
 	"strings"
 	"time"
 
-	"github.com/aws/aws-sdk-go/service/s3"
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
+	s3types "github.com/aws/aws-sdk-go-v2/service/s3/types"
 	apiclient "github.com/metal-stack/api/go/client"
 	apiv2 "github.com/metal-stack/api/go/metalstack/api/v2"
 
 	"github.com/metal-stack/metal-image-cache-sync/cmd/internal/metrics"
 	"github.com/metal-stack/metal-image-cache-sync/pkg/api"
+	"github.com/metal-stack/metal-image-cache-sync/pkg/oci"
 	"github.com/metal-stack/metal-image-cache-sync/pkg/utils"
 )
 
@@ -24,13 +27,15 @@ type SyncLister struct {
 	logger         *slog.Logger
 	client         apiclient.Client
 	config         *api.Config
-	s3             *s3.S3
+	s3             *s3.Client
 	stop           context.Context
 	imageCollector *metrics.ImageCollector
 	httpClient     *http.Client
+	// ociResolver resolves images which are OCI artifacts, nil if the oci cache is disabled.
+	ociResolver *oci.Resolver
 }
 
-func NewSyncLister(logger *slog.Logger, client apiclient.Client, s3 *s3.S3, imageCollector *metrics.ImageCollector, config *api.Config, stop context.Context) *SyncLister {
+func NewSyncLister(logger *slog.Logger, client apiclient.Client, s3 *s3.Client, ociResolver *oci.Resolver, imageCollector *metrics.ImageCollector, config *api.Config, stop context.Context) *SyncLister {
 	return &SyncLister{
 		logger:         logger,
 		client:         client,
@@ -39,6 +44,7 @@ func NewSyncLister(logger *slog.Logger, client apiclient.Client, s3 *s3.S3, imag
 		stop:           stop,
 		imageCollector: imageCollector,
 		httpClient:     http.DefaultClient,
+		ociResolver:    ociResolver,
 	}
 }
 
@@ -85,6 +91,28 @@ func (s *SyncLister) DetermineImageSyncList(ctx context.Context) ([]*api.OS, err
 		majorMinor := fmt.Sprintf("%d.%d", ver.Major(), ver.Minor())
 		imageVersions := versions[majorMinor]
 
+		if oci.IsOCI(img.Url) {
+			if s.ociResolver == nil {
+				s.logger.Debug("oci cache is disabled, skipping oci image", "id", img.Id, "url", img.Url)
+				continue
+			}
+
+			ociImage, err := s.ociResolver.Resolve(ctx, img.Url)
+			if err != nil {
+				s.logger.Error("oci image is not accessible, skipping", "id", img.Id, "url", img.Url, "error", err)
+				continue
+			}
+
+			versions[majorMinor] = append(imageVersions, api.OS{
+				Name:    os,
+				Version: ver,
+				ApiRef:  img,
+				OCI:     ociImage,
+			})
+			images[os] = versions
+			continue
+		}
+
 		u, err := url.Parse(img.Url)
 		if err != nil {
 			s.logger.Error("image url is invalid, skipping", "error", err)
@@ -119,7 +147,16 @@ func (s *SyncLister) DetermineImageSyncList(ctx context.Context) ([]*api.OS, err
 		images[os] = versions
 	}
 
-	var sizeCount int64
+	syncImages := s.selectImages(images)
+
+	s.imageCollector.SetUnsyncedImageCount(len(resp.Images) - len(syncImages))
+
+	return syncImages, nil
+}
+
+// selectImages selects the images to sync: at most max images per name, reduced to the maximum cache size
+// as long as there are more than min images per name.
+func (s *SyncLister) selectImages(images api.OSImagesByOS) []*api.OS {
 	var syncImages []*api.OS
 	for _, versions := range images {
 		for _, versionedImages := range versions {
@@ -132,7 +169,6 @@ func (s *SyncLister) DetermineImageSyncList(ctx context.Context) ([]*api.OS, err
 					break
 				}
 				amount += 1
-				sizeCount += *img.ImageRef.Size
 				syncImages = append(syncImages, &img)
 			}
 		}
@@ -140,17 +176,16 @@ func (s *SyncLister) DetermineImageSyncList(ctx context.Context) ([]*api.OS, err
 
 	api.SortOSImagesByName(syncImages)
 
-	for sizeCount < s.config.MaxCacheSize {
-		syncImages, sizeCount, err = s.reduce(syncImages, sizeCount)
+	for api.TotalSize(syncImages) > s.config.MaxCacheSize {
+		var err error
+		syncImages, err = s.reduce(syncImages)
 		if err != nil {
 			s.logger.Warn("cannot reduce anymore images (all at minimum size), exceeding maximum cache size")
 			break
 		}
 	}
 
-	s.imageCollector.SetUnsyncedImageCount(len(resp.Images) - len(syncImages))
-
-	return syncImages, nil
+	return syncImages
 }
 
 func (s *SyncLister) isExcluded(url string) bool {
@@ -294,7 +329,9 @@ func retrieveContentLength(ctx context.Context, c *http.Client, url string) (int
 	return int64(size), nil // nolint:gosec
 }
 
-func (s *SyncLister) reduce(images []*api.OS, sizeCount int64) ([]*api.OS, int64, error) {
+// reduce removes the oldest image of the image variant with the most images,
+// if this variant has more than the minimum amount of images.
+func (s *SyncLister) reduce(images []*api.OS) ([]*api.OS, error) {
 	groups := map[string][]*api.OS{}
 	for _, img := range images {
 		key := fmt.Sprintf("%s-%d.%d", img.Name, img.Version.Major(), img.Version.Minor())
@@ -317,13 +354,11 @@ func (s *SyncLister) reduce(images []*api.OS, sizeCount int64) ([]*api.OS, int64
 	}
 
 	if biggestGroup == "" {
-		return images, sizeCount, fmt.Errorf("can not reduce any further")
+		return images, fmt.Errorf("can not reduce any further")
 	}
 
 	groupImages := groups[biggestGroup]
 	groups[biggestGroup] = append([]*api.OS{}, groupImages[1:]...)
-
-	newSize := sizeCount - *groupImages[0].ImageRef.Size
 
 	var result []*api.OS
 	for _, imgs := range groups {
@@ -332,22 +367,35 @@ func (s *SyncLister) reduce(images []*api.OS, sizeCount int64) ([]*api.OS, int64
 
 	api.SortOSImagesByName(result)
 
-	return result, newSize, nil
+	return result, nil
 }
 
-func (s *SyncLister) retrieveImagesFromS3() (map[string]s3.Object, error) {
-	res := map[string]s3.Object{}
+func (s *SyncLister) retrieveImagesFromS3() (map[string]s3types.Object, error) {
+	res := map[string]s3types.Object{}
 
-	err := s.s3.ListObjectsPages(&s3.ListObjectsInput{
-		Bucket: &s.config.ImageBucket,
-	}, func(objects *s3.ListObjectsOutput, lastPage bool) bool {
-		for _, o := range objects.Contents {
-			res[*o.Key] = *o
+	var marker *string
+	for {
+		page, err := s.s3.ListObjects(s.stop, &s3.ListObjectsInput{
+			Bucket: &s.config.ImageBucket,
+			Marker: marker,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("cannot list s3 objects:%w", err)
 		}
-		return true
-	})
-	if err != nil {
-		return nil, fmt.Errorf("cannot list s3 objects:%w", err)
+
+		for _, o := range page.Contents {
+			res[*o.Key] = o
+		}
+
+		if !aws.ToBool(page.IsTruncated) || len(page.Contents) == 0 {
+			break
+		}
+
+		// NextMarker is only returned when a delimiter is set, otherwise the last key is used as marker
+		marker = page.NextMarker
+		if marker == nil {
+			marker = page.Contents[len(page.Contents)-1].Key
+		}
 	}
 
 	return res, nil

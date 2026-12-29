@@ -20,6 +20,9 @@ type Config struct {
 	KernelCacheBindAddress    string
 	BootImageCacheBindAddress string
 
+	OCICacheEnabled     bool
+	OCICacheBindAddress string
+
 	MetalAPIServerURL       string `validate:"required"`
 	MetalAPIServerTokenPath string `validate:"required"`
 
@@ -49,6 +52,8 @@ func NewConfig() (*Config, error) {
 		MetalAPIServerTokenPath:   viper.GetString("metal-apiserver-token-path"),
 		BootImageCacheBindAddress: viper.GetString("boot-image-cache-bind-address"),
 		KernelCacheBindAddress:    viper.GetString("kernel-cache-bind-address"),
+		OCICacheEnabled:           viper.GetBool("enable-oci-cache"),
+		OCICacheBindAddress:       viper.GetString("oci-cache-bind-address"),
 		MinImagesPerName:          viper.GetInt("min-images-per-name"),
 		MaxImagesPerName:          viper.GetInt("max-images-per-name"),
 		ImageStore:                viper.GetString("image-store"),
@@ -78,6 +83,11 @@ func (c *Config) GetTmpDownloadPath() string {
 
 func (c *Config) GetKernelRootPath() string {
 	return path.Join(c.CacheRootPath, "kernels")
+}
+
+// GetOCIRootPath returns the path of the OCI image layout which stores the OS images which are OCI artifacts.
+func (c *Config) GetOCIRootPath() string {
+	return path.Join(c.CacheRootPath, "oci")
 }
 
 func (c *Config) GetBootImageRootPath() string {
@@ -112,6 +122,12 @@ func (c *Config) Validate(fs afero.Fs) error {
 	if c.BootImageCacheEnabled {
 		if c.BootImageCacheBindAddress == "" {
 			return fmt.Errorf("boot image cache bind address must be set")
+		}
+	}
+
+	if c.OCICacheEnabled {
+		if c.OCICacheBindAddress == "" {
+			return fmt.Errorf("oci cache bind address must be set")
 		}
 	}
 

@@ -7,16 +7,22 @@ import (
 	"github.com/prometheus/client_golang/prometheus/collectors"
 )
 
+const (
+	formatLabel   = "format"
+	formatTarball = "tarball"
+	formatOCI     = "oci"
+)
+
 type ImageCollector struct {
-	logger                    *slog.Logger
-	reg                       *prometheus.Registry
-	rootPath                  string
-	cacheMissInc              func()
-	cacheSyncDownloadBytesAdd func(float64)
-	cacheSyncDownloadInc      func()
-	cacheDownloadsInc         func()
-	cacheUnsyncedImageCount   func(float64)
-	metalAPIImageCount        func(float64)
+	logger                  *slog.Logger
+	reg                     *prometheus.Registry
+	rootPath                string
+	cacheMisses             *prometheus.GaugeVec
+	cacheSyncDownloadBytes  *prometheus.GaugeVec
+	cacheSyncDownloadCount  *prometheus.GaugeVec
+	cacheDownloads          *prometheus.GaugeVec
+	cacheUnsyncedImageCount func(float64)
+	metalAPIImageCount      func(float64)
 }
 
 func MustImageMetrics(logger *slog.Logger, rootPath string) *ImageCollector {
@@ -27,13 +33,15 @@ func MustImageMetrics(logger *slog.Logger, rootPath string) *ImageCollector {
 	}
 
 	cacheSize := prometheus.NewGaugeFunc(prometheus.GaugeOpts{
-		Name: "current_cache_size",
-		Help: "Current size of the cache directory in bytes",
+		Name:        "current_cache_size",
+		Help:        "Current size of the cache directory in bytes",
+		ConstLabels: prometheus.Labels{formatLabel: formatTarball},
 	}, c.cacheDirSize)
 
 	cacheImageCount := prometheus.NewGaugeFunc(prometheus.GaugeOpts{
-		Name: "cache_image_count",
-		Help: "Current amount of images in the cache (amount of files in cache directory excluding checksums)",
+		Name:        "cache_image_count",
+		Help:        "Current amount of images in the cache (amount of files in cache directory excluding checksums)",
+		ConstLabels: prometheus.Labels{formatLabel: formatTarball},
 	}, c.cacheImageCount)
 
 	cacheUnsyncedImageCount := prometheus.NewGauge(prometheus.GaugeOpts{
@@ -48,42 +56,75 @@ func MustImageMetrics(logger *slog.Logger, rootPath string) *ImageCollector {
 	})
 	c.metalAPIImageCount = metalImageCount.Set
 
-	cacheMisses := prometheus.NewGauge(prometheus.GaugeOpts{
+	c.cacheMisses = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "cache_misses",
 		Help: "Amount of cache misses during instance lifetime",
-	})
-	c.cacheMissInc = cacheMisses.Inc
+	}, []string{formatLabel})
 
-	cacheSyncDownloadBytes := prometheus.NewGauge(prometheus.GaugeOpts{
+	c.cacheSyncDownloadBytes = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "cache_sync_downloaded_image_bytes",
 		Help: "Amount of bytes downloaded by the image cache during instance lifetime",
-	})
-	c.cacheSyncDownloadBytesAdd = cacheSyncDownloadBytes.Add
+	}, []string{formatLabel})
 
-	cacheSyncDownloadCount := prometheus.NewGauge(prometheus.GaugeOpts{
+	c.cacheSyncDownloadCount = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "cache_sync_downloaded_image_count",
 		Help: "Amount of images downloaded by the image cache during instance lifetime",
-	})
-	c.cacheSyncDownloadInc = cacheSyncDownloadCount.Inc
+	}, []string{formatLabel})
 
-	cacheDownloadsInc := prometheus.NewGauge(prometheus.GaugeOpts{
+	c.cacheDownloads = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "cache_image_downloads",
 		Help: "Amount of images downloaded from the image cache during instance lifetime",
-	})
-	c.cacheDownloadsInc = cacheDownloadsInc.Inc
+	}, []string{formatLabel})
+
+	// initialize the series of tarballs, which have always been there
+	for _, v := range []*prometheus.GaugeVec{c.cacheMisses, c.cacheSyncDownloadBytes, c.cacheSyncDownloadCount, c.cacheDownloads} {
+		v.WithLabelValues(formatTarball)
+	}
 
 	c.reg.MustRegister(collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
 	c.reg.MustRegister(collectors.NewGoCollector())
 	c.reg.MustRegister(cacheSize)
 	c.reg.MustRegister(cacheImageCount)
 	c.reg.MustRegister(cacheUnsyncedImageCount)
-	c.reg.MustRegister(cacheMisses)
-	c.reg.MustRegister(cacheSyncDownloadBytes)
-	c.reg.MustRegister(cacheSyncDownloadCount)
-	c.reg.MustRegister(cacheDownloadsInc)
+	c.reg.MustRegister(c.cacheMisses)
+	c.reg.MustRegister(c.cacheSyncDownloadBytes)
+	c.reg.MustRegister(c.cacheSyncDownloadCount)
+	c.reg.MustRegister(c.cacheDownloads)
 	c.reg.MustRegister(metalImageCount)
 
 	return c
+}
+
+// EnableOCIMetrics registers the metrics of the OCI cache, which stores its artifacts in rootPath.
+// count returns the amount of cached artifacts.
+func (c *ImageCollector) EnableOCIMetrics(rootPath string, count func() (int, error)) {
+	for _, v := range []*prometheus.GaugeVec{c.cacheMisses, c.cacheSyncDownloadBytes, c.cacheSyncDownloadCount, c.cacheDownloads} {
+		v.WithLabelValues(formatOCI)
+	}
+
+	c.reg.MustRegister(prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+		Name:        "current_cache_size",
+		Help:        "Current size of the cache directory in bytes",
+		ConstLabels: prometheus.Labels{formatLabel: formatOCI},
+	}, func() float64 {
+		size, err := dirSize(rootPath)
+		if err != nil {
+			c.logger.Error("error collecting oci cache dir size metric", "error", err)
+		}
+		return float64(size)
+	}))
+
+	c.reg.MustRegister(prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+		Name:        "cache_image_count",
+		Help:        "Current amount of images in the cache (amount of files in cache directory excluding checksums)",
+		ConstLabels: prometheus.Labels{formatLabel: formatOCI},
+	}, func() float64 {
+		n, err := count()
+		if err != nil {
+			c.logger.Error("error collecting oci image cache count metric", "error", err)
+		}
+		return float64(n)
+	}))
 }
 
 func (c *ImageCollector) cacheDirSize() float64 {
@@ -107,15 +148,15 @@ func (c *ImageCollector) cacheImageCount() float64 {
 }
 
 func (c *ImageCollector) IncrementCacheMiss() {
-	c.cacheMissInc()
+	c.cacheMisses.WithLabelValues(formatTarball).Inc()
 }
 
 func (c *ImageCollector) AddSyncDownloadImageBytes(b int64) {
-	c.cacheSyncDownloadBytesAdd(float64(b))
+	c.cacheSyncDownloadBytes.WithLabelValues(formatTarball).Add(float64(b))
 }
 
 func (c *ImageCollector) IncrementSyncDownloadImageCount() {
-	c.cacheSyncDownloadInc()
+	c.cacheSyncDownloadCount.WithLabelValues(formatTarball).Inc()
 }
 
 func (c *ImageCollector) SetUnsyncedImageCount(b int) {
@@ -123,11 +164,31 @@ func (c *ImageCollector) SetUnsyncedImageCount(b int) {
 }
 
 func (c *ImageCollector) IncrementDownloads() {
-	c.cacheDownloadsInc()
+	c.cacheDownloads.WithLabelValues(formatTarball).Inc()
 }
 
 func (c *ImageCollector) SetMetalAPIImageCount(b int) {
 	c.metalAPIImageCount(float64(b))
+}
+
+// IncrementOCICacheMiss implements oci.ServeMetrics.
+func (c *ImageCollector) IncrementOCICacheMiss() {
+	c.cacheMisses.WithLabelValues(formatOCI).Inc()
+}
+
+// IncrementOCIDownloads implements oci.ServeMetrics.
+func (c *ImageCollector) IncrementOCIDownloads() {
+	c.cacheDownloads.WithLabelValues(formatOCI).Inc()
+}
+
+// AddOCISyncDownloadBytes implements oci.SyncMetrics.
+func (c *ImageCollector) AddOCISyncDownloadBytes(n int64) {
+	c.cacheSyncDownloadBytes.WithLabelValues(formatOCI).Add(float64(n))
+}
+
+// IncrementOCISyncDownloadCount implements oci.SyncMetrics.
+func (c *ImageCollector) IncrementOCISyncDownloadCount() {
+	c.cacheSyncDownloadCount.WithLabelValues(formatOCI).Inc()
 }
 
 func (c *ImageCollector) GetGatherer() prometheus.Gatherer {

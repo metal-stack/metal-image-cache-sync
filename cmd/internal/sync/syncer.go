@@ -13,7 +13,7 @@ import (
 	"path"
 	"strings"
 
-	"github.com/aws/aws-sdk-go/service/s3/s3manager"
+	"github.com/aws/aws-sdk-go-v2/feature/s3/transfermanager"
 	"github.com/docker/go-units"
 	"github.com/metal-stack/metal-image-cache-sync/cmd/internal/metrics"
 	"github.com/metal-stack/metal-image-cache-sync/pkg/api"
@@ -25,14 +25,14 @@ type Syncer struct {
 	logger         *slog.Logger
 	fs             afero.Fs
 	tmpPath        string
-	s3             *s3manager.Downloader
+	s3             *transfermanager.Client
 	stop           context.Context
 	dry            bool
 	imageCollector *metrics.ImageCollector
 	httpClient     *http.Client
 }
 
-func NewSyncer(logger *slog.Logger, fs afero.Fs, s3 *s3manager.Downloader, config *api.Config, collector *metrics.ImageCollector, stop context.Context) (*Syncer, error) {
+func NewSyncer(logger *slog.Logger, fs afero.Fs, s3 *transfermanager.Client, config *api.Config, collector *metrics.ImageCollector, stop context.Context) (*Syncer, error) {
 	err := fs.MkdirAll(config.GetImageRootPath(), 0755)
 	if err != nil {
 		return nil, fmt.Errorf("error creating image subdirectory in cache root:%w", err)

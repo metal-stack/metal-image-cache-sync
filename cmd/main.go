@@ -11,12 +11,11 @@ import (
 	"strings"
 	"time"
 
-	"github.com/aws/aws-sdk-go/aws"
-	"github.com/aws/aws-sdk-go/aws/client"
-	"github.com/aws/aws-sdk-go/aws/credentials"
-	"github.com/aws/aws-sdk-go/aws/session"
-	"github.com/aws/aws-sdk-go/service/s3"
-	"github.com/aws/aws-sdk-go/service/s3/s3manager"
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/aws/retry"
+	"github.com/aws/aws-sdk-go-v2/feature/s3/transfermanager"
+	tmtypes "github.com/aws/aws-sdk-go-v2/feature/s3/transfermanager/types"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
 	apiclient "github.com/metal-stack/api/go/client"
 	apiv2 "github.com/metal-stack/api/go/metalstack/api/v2"
 
@@ -24,6 +23,7 @@ import (
 	"github.com/metal-stack/metal-image-cache-sync/cmd/internal/metrics"
 	"github.com/metal-stack/metal-image-cache-sync/cmd/internal/sync"
 	"github.com/metal-stack/metal-image-cache-sync/pkg/api"
+	"github.com/metal-stack/metal-image-cache-sync/pkg/oci"
 	"github.com/metal-stack/metal-image-cache-sync/pkg/utils"
 	"github.com/metal-stack/v"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
@@ -43,8 +43,10 @@ var (
 	cfgFile string
 	lister  *synclister.SyncLister
 	syncer  *sync.Syncer
-	logger  *slog.Logger
-	stop    context.Context
+	// ociCache is nil if the oci cache is disabled
+	ociCache *oci.Cache
+	logger   *slog.Logger
+	stop     context.Context
 )
 
 var rootCmd = &cobra.Command{
@@ -97,6 +99,9 @@ func init() {
 
 	rootCmd.Flags().Bool("enable-boot-image-cache", true, "enables caching initrd images used for PXE booting inside partitions")
 	rootCmd.Flags().String("boot-image-cache-bind-address", "0.0.0.0:3002", "kernel cache http server bind address")
+
+	rootCmd.Flags().Bool("enable-oci-cache", true, "enables caching os images which are oci artifacts (oci:// urls), served as read-only registry used by metal-hammer as mirror")
+	rootCmd.Flags().String("oci-cache-bind-address", "0.0.0.0:3003", "oci cache registry bind address")
 
 	rootCmd.Flags().StringSlice("excludes", []string{"/pull_requests/"}, "url paths to exclude from the sync")
 
@@ -200,25 +205,26 @@ func run() error {
 	kernelCollector := metrics.MustKernelMetrics(logger.WithGroup("metrics"), c.GetKernelRootPath())
 	bootImageCollector := metrics.MustBootImageMetrics(logger.WithGroup("metrics"), c.GetBootImageRootPath())
 
-	dummyRegion := "dummy" // we don't use AWS S3, we don't need a proper region
-	ss, err := session.NewSession(&aws.Config{
-		Endpoint:    &c.ImageStore,
-		Region:      &dummyRegion,
-		Credentials: credentials.AnonymousCredentials,
-		Retryer: client.DefaultRetryer{
-			NumMaxRetries: 3,
-			MinRetryDelay: 10 * time.Second,
-		},
+	s3Client := newS3Client(c.ImageStore)
+	s3Downloader := transfermanager.New(s3Client, func(o *transfermanager.Options) {
+		// ranged gets work for every object, also for those which were not uploaded with multipart
+		o.GetObjectType = tmtypes.GetObjectRanges
 	})
-	if err != nil {
-		logger.Error("cannot create s3 client", "error", err)
-		return err
+
+	var ociResolver *oci.Resolver
+	if c.OCICacheEnabled {
+		ociResolver = oci.NewResolver(logger.WithGroup("oci-resolver"))
+		ociCache, err = oci.NewCache(logger.WithGroup("oci-cache"), c.GetOCIRootPath(), oci.DefaultRetryPolicy, imageCollector)
+		if err != nil {
+			logger.Error("cannot create oci cache", "error", err)
+			return err
+		}
+		imageCollector.EnableOCIMetrics(ociCache.Root(), func() (int, error) {
+			return ociCache.Count(context.Background())
+		})
 	}
 
-	s3Client := s3.New(ss)
-	s3Downloader := s3manager.NewDownloader(ss)
-
-	lister = synclister.NewSyncLister(logger.WithGroup("sync-lister"), mc, s3Client, imageCollector, c, stop)
+	lister = synclister.NewSyncLister(logger.WithGroup("sync-lister"), mc, s3Client, ociResolver, imageCollector, c, stop)
 
 	syncer, err = sync.NewSyncer(logger.WithGroup("syncer"), fs, s3Downloader, c, imageCollector, stop)
 	if err != nil {
@@ -251,6 +257,14 @@ func run() error {
 	if c.BootImageCacheEnabled {
 		handlers = append(handlers, newCacheFileHandler(c.BootImageCacheBindAddress, c.GetBootImageRootPath(), bootImageCollector))
 	}
+	if ociCache != nil {
+		handlers = append(handlers, cacheFileHandler{
+			serveDir:    c.GetOCIRootPath(),
+			handler:     oci.NewServer(ociCache, imageCollector),
+			collector:   imageCollector,
+			bindAddress: c.OCICacheBindAddress,
+		})
+	}
 
 	logger.Info("start metal stack image sync", "version", v.V.String())
 
@@ -265,7 +279,7 @@ func run() error {
 				logger.Error("health endpoint could not write response body", "error", err)
 			}
 		})
-		router.HandleFunc("/", h.handle)
+		router.Handle("/", h.handler)
 
 		srv := http.Server{
 			Addr:              h.bindAddress,
@@ -331,17 +345,21 @@ func run() error {
 type cacheFileHandler struct {
 	serveDir     string
 	serveHandler http.Handler
-	collector    metrics.DownloadCollector
-	bindAddress  string
+	// handler serves the requests besides /health and /metrics
+	handler     http.Handler
+	collector   metrics.DownloadCollector
+	bindAddress string
 }
 
 func newCacheFileHandler(bindAddr, serveDir string, collector metrics.DownloadCollector) cacheFileHandler {
-	return cacheFileHandler{
+	c := cacheFileHandler{
 		serveDir:     serveDir,
 		serveHandler: http.FileServer(http.Dir(serveDir)),
 		collector:    collector,
 		bindAddress:  bindAddr,
 	}
+	c.handler = http.HandlerFunc(c.handle)
+	return c
 }
 
 func (c *cacheFileHandler) handle(w http.ResponseWriter, r *http.Request) {
@@ -373,17 +391,32 @@ func runSync(c *api.Config) error {
 			return fmt.Errorf("cannot gather images:%w", err)
 		}
 
-		var converted api.CacheEntities
+		var (
+			converted api.CacheEntities
+			ociImages []*oci.Image
+		)
 		for _, s := range syncImages {
+			if s.OCI != nil {
+				ociImages = append(ociImages, s.OCI)
+				continue
+			}
 			converted = append(converted, s)
 		}
 
+		var errs []error
 		err = syncer.Sync(c.GetImageRootPath(), converted)
 		if err != nil {
-			return fmt.Errorf("error during image sync:%w", err)
+			errs = append(errs, fmt.Errorf("error during image sync:%w", err))
 		}
 
-		return nil
+		if ociCache != nil {
+			err = ociCache.Sync(ctx, ociImages, c.DryRun)
+			if err != nil {
+				errs = append(errs, fmt.Errorf("error during oci image sync:%w", err))
+			}
+		}
+
+		return errors.Join(errs...)
 	}()
 	if err != nil {
 		errs = append(errs, err)
@@ -438,4 +471,33 @@ func runSync(c *api.Config) error {
 	}
 
 	return nil
+}
+
+func newS3Client(endpoint string) *s3.Client {
+	if !strings.Contains(endpoint, "://") {
+		endpoint = "https://" + endpoint
+	}
+
+	return s3.New(s3.Options{
+		BaseEndpoint: &endpoint,
+		Region:       "dummy", // we don't use AWS S3, we don't need a proper region
+		Credentials:  aws.AnonymousCredentials{},
+		// the image store is not necessarily AWS S3, only calculate and validate checksums when required
+		RequestChecksumCalculation: aws.RequestChecksumCalculationWhenRequired,
+		ResponseChecksumValidation: aws.ResponseChecksumValidationWhenRequired,
+		Retryer: retry.NewStandard(func(o *retry.StandardOptions) {
+			o.MaxAttempts = 4 // initial attempt + 3 retries
+			o.Backoff = exponentialBackoff{minDelay: 10 * time.Second, maxDelay: 5 * time.Minute}
+		}),
+	})
+}
+
+type exponentialBackoff struct {
+	minDelay time.Duration
+	maxDelay time.Duration
+}
+
+func (b exponentialBackoff) BackoffDelay(attempt int, _ error) (time.Duration, error) {
+	delay := b.minDelay << min(max(attempt-1, 0), 10)
+	return min(delay, b.maxDelay), nil
 }

@@ -19,6 +19,7 @@ import (
 
 	"github.com/metal-stack/metal-image-cache-sync/cmd/internal/metrics"
 	"github.com/metal-stack/metal-image-cache-sync/pkg/api"
+	"github.com/metal-stack/metal-image-cache-sync/pkg/oci"
 	"github.com/metal-stack/metal-image-cache-sync/pkg/utils"
 )
 
@@ -30,9 +31,11 @@ type SyncLister struct {
 	stop           context.Context
 	imageCollector *metrics.ImageCollector
 	httpClient     *http.Client
+	// ociResolver resolves images which are OCI artifacts, nil if the oci cache is disabled.
+	ociResolver *oci.Resolver
 }
 
-func NewSyncLister(logger *slog.Logger, client apiclient.Client, s3 *s3.Client, imageCollector *metrics.ImageCollector, config *api.Config, stop context.Context) *SyncLister {
+func NewSyncLister(logger *slog.Logger, client apiclient.Client, s3 *s3.Client, ociResolver *oci.Resolver, imageCollector *metrics.ImageCollector, config *api.Config, stop context.Context) *SyncLister {
 	return &SyncLister{
 		logger:         logger,
 		client:         client,
@@ -41,6 +44,7 @@ func NewSyncLister(logger *slog.Logger, client apiclient.Client, s3 *s3.Client, 
 		stop:           stop,
 		imageCollector: imageCollector,
 		httpClient:     http.DefaultClient,
+		ociResolver:    ociResolver,
 	}
 }
 
@@ -87,6 +91,28 @@ func (s *SyncLister) DetermineImageSyncList(ctx context.Context) ([]*api.OS, err
 		majorMinor := fmt.Sprintf("%d.%d", ver.Major(), ver.Minor())
 		imageVersions := versions[majorMinor]
 
+		if oci.IsOCI(img.Url) {
+			if s.ociResolver == nil {
+				s.logger.Debug("oci cache is disabled, skipping oci image", "id", img.Id, "url", img.Url)
+				continue
+			}
+
+			ociImage, err := s.ociResolver.Resolve(ctx, img.Url)
+			if err != nil {
+				s.logger.Error("oci image is not accessible, skipping", "id", img.Id, "url", img.Url, "error", err)
+				continue
+			}
+
+			versions[majorMinor] = append(imageVersions, api.OS{
+				Name:    os,
+				Version: ver,
+				ApiRef:  img,
+				OCI:     ociImage,
+			})
+			images[os] = versions
+			continue
+		}
+
 		u, err := url.Parse(img.Url)
 		if err != nil {
 			s.logger.Error("image url is invalid, skipping", "error", err)
@@ -121,7 +147,16 @@ func (s *SyncLister) DetermineImageSyncList(ctx context.Context) ([]*api.OS, err
 		images[os] = versions
 	}
 
-	var sizeCount int64
+	syncImages := s.selectImages(images)
+
+	s.imageCollector.SetUnsyncedImageCount(len(resp.Images) - len(syncImages))
+
+	return syncImages, nil
+}
+
+// selectImages selects the images to sync: at most max images per name, reduced to the maximum cache size
+// as long as there are more than min images per name.
+func (s *SyncLister) selectImages(images api.OSImagesByOS) []*api.OS {
 	var syncImages []*api.OS
 	for _, versions := range images {
 		for _, versionedImages := range versions {
@@ -134,7 +169,6 @@ func (s *SyncLister) DetermineImageSyncList(ctx context.Context) ([]*api.OS, err
 					break
 				}
 				amount += 1
-				sizeCount += *img.ImageRef.Size
 				syncImages = append(syncImages, &img)
 			}
 		}
@@ -142,17 +176,16 @@ func (s *SyncLister) DetermineImageSyncList(ctx context.Context) ([]*api.OS, err
 
 	api.SortOSImagesByName(syncImages)
 
-	for sizeCount < s.config.MaxCacheSize {
-		syncImages, sizeCount, err = s.reduce(syncImages, sizeCount)
+	for api.TotalSize(syncImages) > s.config.MaxCacheSize {
+		var err error
+		syncImages, err = s.reduce(syncImages)
 		if err != nil {
 			s.logger.Warn("cannot reduce anymore images (all at minimum size), exceeding maximum cache size")
 			break
 		}
 	}
 
-	s.imageCollector.SetUnsyncedImageCount(len(resp.Images) - len(syncImages))
-
-	return syncImages, nil
+	return syncImages
 }
 
 func (s *SyncLister) isExcluded(url string) bool {
@@ -296,7 +329,9 @@ func retrieveContentLength(ctx context.Context, c *http.Client, url string) (int
 	return int64(size), nil // nolint:gosec
 }
 
-func (s *SyncLister) reduce(images []*api.OS, sizeCount int64) ([]*api.OS, int64, error) {
+// reduce removes the oldest image of the image variant with the most images,
+// if this variant has more than the minimum amount of images.
+func (s *SyncLister) reduce(images []*api.OS) ([]*api.OS, error) {
 	groups := map[string][]*api.OS{}
 	for _, img := range images {
 		key := fmt.Sprintf("%s-%d.%d", img.Name, img.Version.Major(), img.Version.Minor())
@@ -319,13 +354,11 @@ func (s *SyncLister) reduce(images []*api.OS, sizeCount int64) ([]*api.OS, int64
 	}
 
 	if biggestGroup == "" {
-		return images, sizeCount, fmt.Errorf("can not reduce any further")
+		return images, fmt.Errorf("can not reduce any further")
 	}
 
 	groupImages := groups[biggestGroup]
 	groups[biggestGroup] = append([]*api.OS{}, groupImages[1:]...)
-
-	newSize := sizeCount - *groupImages[0].ImageRef.Size
 
 	var result []*api.OS
 	for _, imgs := range groups {
@@ -334,7 +367,7 @@ func (s *SyncLister) reduce(images []*api.OS, sizeCount int64) ([]*api.OS, int64
 
 	api.SortOSImagesByName(result)
 
-	return result, newSize, nil
+	return result, nil
 }
 
 func (s *SyncLister) retrieveImagesFromS3() (map[string]s3types.Object, error) {

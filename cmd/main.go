@@ -23,6 +23,7 @@ import (
 	"github.com/metal-stack/metal-image-cache-sync/cmd/internal/metrics"
 	"github.com/metal-stack/metal-image-cache-sync/cmd/internal/sync"
 	"github.com/metal-stack/metal-image-cache-sync/pkg/api"
+	"github.com/metal-stack/metal-image-cache-sync/pkg/oci"
 	"github.com/metal-stack/metal-image-cache-sync/pkg/utils"
 	"github.com/metal-stack/v"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
@@ -42,8 +43,10 @@ var (
 	cfgFile string
 	lister  *synclister.SyncLister
 	syncer  *sync.Syncer
-	logger  *slog.Logger
-	stop    context.Context
+	// ociCache is nil if the oci cache is disabled
+	ociCache *oci.Cache
+	logger   *slog.Logger
+	stop     context.Context
 )
 
 var rootCmd = &cobra.Command{
@@ -96,6 +99,9 @@ func init() {
 
 	rootCmd.Flags().Bool("enable-boot-image-cache", true, "enables caching initrd images used for PXE booting inside partitions")
 	rootCmd.Flags().String("boot-image-cache-bind-address", "0.0.0.0:3002", "kernel cache http server bind address")
+
+	rootCmd.Flags().Bool("enable-oci-cache", true, "enables caching os images which are oci artifacts (oci:// urls), served as read-only registry used by metal-hammer as mirror")
+	rootCmd.Flags().String("oci-cache-bind-address", "0.0.0.0:3003", "oci cache registry bind address")
 
 	rootCmd.Flags().StringSlice("excludes", []string{"/pull_requests/"}, "url paths to exclude from the sync")
 
@@ -205,7 +211,20 @@ func run() error {
 		o.GetObjectType = tmtypes.GetObjectRanges
 	})
 
-	lister = synclister.NewSyncLister(logger.WithGroup("sync-lister"), mc, s3Client, imageCollector, c, stop)
+	var ociResolver *oci.Resolver
+	if c.OCICacheEnabled {
+		ociResolver = oci.NewResolver(logger.WithGroup("oci-resolver"))
+		ociCache, err = oci.NewCache(logger.WithGroup("oci-cache"), c.GetOCIRootPath(), oci.DefaultRetryPolicy, imageCollector)
+		if err != nil {
+			logger.Error("cannot create oci cache", "error", err)
+			return err
+		}
+		imageCollector.EnableOCIMetrics(ociCache.Root(), func() (int, error) {
+			return ociCache.Count(context.Background())
+		})
+	}
+
+	lister = synclister.NewSyncLister(logger.WithGroup("sync-lister"), mc, s3Client, ociResolver, imageCollector, c, stop)
 
 	syncer, err = sync.NewSyncer(logger.WithGroup("syncer"), fs, s3Downloader, c, imageCollector, stop)
 	if err != nil {
@@ -238,6 +257,14 @@ func run() error {
 	if c.BootImageCacheEnabled {
 		handlers = append(handlers, newCacheFileHandler(c.BootImageCacheBindAddress, c.GetBootImageRootPath(), bootImageCollector))
 	}
+	if ociCache != nil {
+		handlers = append(handlers, cacheFileHandler{
+			serveDir:    c.GetOCIRootPath(),
+			handler:     oci.NewServer(ociCache, imageCollector),
+			collector:   imageCollector,
+			bindAddress: c.OCICacheBindAddress,
+		})
+	}
 
 	logger.Info("start metal stack image sync", "version", v.V.String())
 
@@ -252,7 +279,7 @@ func run() error {
 				logger.Error("health endpoint could not write response body", "error", err)
 			}
 		})
-		router.HandleFunc("/", h.handle)
+		router.Handle("/", h.handler)
 
 		srv := http.Server{
 			Addr:              h.bindAddress,
@@ -318,17 +345,21 @@ func run() error {
 type cacheFileHandler struct {
 	serveDir     string
 	serveHandler http.Handler
-	collector    metrics.DownloadCollector
-	bindAddress  string
+	// handler serves the requests besides /health and /metrics
+	handler     http.Handler
+	collector   metrics.DownloadCollector
+	bindAddress string
 }
 
 func newCacheFileHandler(bindAddr, serveDir string, collector metrics.DownloadCollector) cacheFileHandler {
-	return cacheFileHandler{
+	c := cacheFileHandler{
 		serveDir:     serveDir,
 		serveHandler: http.FileServer(http.Dir(serveDir)),
 		collector:    collector,
 		bindAddress:  bindAddr,
 	}
+	c.handler = http.HandlerFunc(c.handle)
+	return c
 }
 
 func (c *cacheFileHandler) handle(w http.ResponseWriter, r *http.Request) {
@@ -360,17 +391,32 @@ func runSync(c *api.Config) error {
 			return fmt.Errorf("cannot gather images:%w", err)
 		}
 
-		var converted api.CacheEntities
+		var (
+			converted api.CacheEntities
+			ociImages []*oci.Image
+		)
 		for _, s := range syncImages {
+			if s.OCI != nil {
+				ociImages = append(ociImages, s.OCI)
+				continue
+			}
 			converted = append(converted, s)
 		}
 
+		var errs []error
 		err = syncer.Sync(c.GetImageRootPath(), converted)
 		if err != nil {
-			return fmt.Errorf("error during image sync:%w", err)
+			errs = append(errs, fmt.Errorf("error during image sync:%w", err))
 		}
 
-		return nil
+		if ociCache != nil {
+			err = ociCache.Sync(ctx, ociImages, c.DryRun)
+			if err != nil {
+				errs = append(errs, fmt.Errorf("error during oci image sync:%w", err))
+			}
+		}
+
+		return errors.Join(errs...)
 	}()
 	if err != nil {
 		errs = append(errs, err)

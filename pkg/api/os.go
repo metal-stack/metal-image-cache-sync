@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"fmt"
+	"maps"
 	"net/http"
 	"sort"
 	"strings"
@@ -13,6 +14,7 @@ import (
 	tmtypes "github.com/aws/aws-sdk-go-v2/feature/s3/transfermanager/types"
 	s3types "github.com/aws/aws-sdk-go-v2/service/s3/types"
 	apiv2 "github.com/metal-stack/api/go/metalstack/api/v2"
+	"github.com/metal-stack/metal-image-cache-sync/pkg/oci"
 	"github.com/spf13/afero"
 )
 
@@ -24,6 +26,8 @@ type OS struct {
 	MD5Ref     s3types.Object
 	BucketKey  string
 	BucketName string
+	// OCI is set if the image is an OCI artifact, the s3 related fields are empty in this case.
+	OCI *oci.Image
 }
 type OSImagesByVersion map[string][]OS
 type OSImagesByOS map[string]OSImagesByVersion
@@ -49,14 +53,46 @@ func (o *OS) GetName() string {
 }
 
 func (o *OS) GetSubPath() string {
+	if o.OCI != nil {
+		return o.OCI.Reference.StoreReference
+	}
 	return o.BucketKey
 }
 
 func (o *OS) GetSize() int64 {
+	if o.OCI != nil {
+		return o.OCI.Size()
+	}
 	if o.ImageRef.Size == nil {
 		return 0
 	}
 	return *o.ImageRef.Size
+}
+
+// sizeParts returns the size of the parts of the image stored in the cache, keyed by an unique identifier.
+// OCI artifacts may share blobs.
+func (o *OS) sizeParts() map[string]int64 {
+	if o.OCI != nil {
+		parts := make(map[string]int64, len(o.OCI.Blobs))
+		for d, size := range o.OCI.Blobs {
+			parts["oci:"+d.String()] = size
+		}
+		return parts
+	}
+	return map[string]int64{"s3:" + o.BucketKey: o.GetSize()}
+}
+
+// TotalSize returns the size the given images occupy in the cache, blobs shared by OCI artifacts are counted once.
+func TotalSize(imgs []*OS) int64 {
+	parts := map[string]int64{}
+	for _, img := range imgs {
+		maps.Copy(parts, img.sizeParts())
+	}
+	var size int64
+	for _, s := range parts {
+		size += s
+	}
+	return size
 }
 
 func (o *OS) HasMD5() bool {

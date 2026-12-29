@@ -7,7 +7,7 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/aws/aws-sdk-go/service/s3/s3manager"
+	"github.com/aws/aws-sdk-go-v2/feature/s3/transfermanager"
 	"github.com/spf13/afero"
 )
 
@@ -33,7 +33,7 @@ func (b BootImage) HasMD5() bool {
 	return true
 }
 
-func (b BootImage) DownloadMD5(ctx context.Context, target *afero.File, c *http.Client, s3downloader *s3manager.Downloader) (string, error) {
+func (b BootImage) DownloadMD5(ctx context.Context, target *afero.File, c *http.Client, s3downloader *transfermanager.Client) (string, error) {
 	md5URL := b.URL + ".md5"
 
 	req, err := http.NewRequest(http.MethodGet, md5URL, nil)
@@ -73,7 +73,7 @@ func (b BootImage) DownloadMD5(ctx context.Context, target *afero.File, c *http.
 	return parts[0], nil
 }
 
-func (b BootImage) Download(ctx context.Context, target afero.File, c *http.Client, s3downloader *s3manager.Downloader) (int64, error) {
+func (b BootImage) Download(ctx context.Context, target afero.File, c *http.Client, s3downloader *transfermanager.Client) (int64, error) {
 	req, err := http.NewRequest(http.MethodGet, b.URL, nil)
 	if err != nil {
 		return 0, fmt.Errorf("unable to create get request:%w", err)

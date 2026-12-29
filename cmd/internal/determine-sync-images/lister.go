@@ -11,7 +11,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/aws/aws-sdk-go/service/s3"
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
+	s3types "github.com/aws/aws-sdk-go-v2/service/s3/types"
 	apiclient "github.com/metal-stack/api/go/client"
 	apiv2 "github.com/metal-stack/api/go/metalstack/api/v2"
 
@@ -24,13 +26,13 @@ type SyncLister struct {
 	logger         *slog.Logger
 	client         apiclient.Client
 	config         *api.Config
-	s3             *s3.S3
+	s3             *s3.Client
 	stop           context.Context
 	imageCollector *metrics.ImageCollector
 	httpClient     *http.Client
 }
 
-func NewSyncLister(logger *slog.Logger, client apiclient.Client, s3 *s3.S3, imageCollector *metrics.ImageCollector, config *api.Config, stop context.Context) *SyncLister {
+func NewSyncLister(logger *slog.Logger, client apiclient.Client, s3 *s3.Client, imageCollector *metrics.ImageCollector, config *api.Config, stop context.Context) *SyncLister {
 	return &SyncLister{
 		logger:         logger,
 		client:         client,
@@ -335,19 +337,32 @@ func (s *SyncLister) reduce(images []*api.OS, sizeCount int64) ([]*api.OS, int64
 	return result, newSize, nil
 }
 
-func (s *SyncLister) retrieveImagesFromS3() (map[string]s3.Object, error) {
-	res := map[string]s3.Object{}
+func (s *SyncLister) retrieveImagesFromS3() (map[string]s3types.Object, error) {
+	res := map[string]s3types.Object{}
 
-	err := s.s3.ListObjectsPages(&s3.ListObjectsInput{
-		Bucket: &s.config.ImageBucket,
-	}, func(objects *s3.ListObjectsOutput, lastPage bool) bool {
-		for _, o := range objects.Contents {
-			res[*o.Key] = *o
+	var marker *string
+	for {
+		page, err := s.s3.ListObjects(s.stop, &s3.ListObjectsInput{
+			Bucket: &s.config.ImageBucket,
+			Marker: marker,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("cannot list s3 objects:%w", err)
 		}
-		return true
-	})
-	if err != nil {
-		return nil, fmt.Errorf("cannot list s3 objects:%w", err)
+
+		for _, o := range page.Contents {
+			res[*o.Key] = o
+		}
+
+		if !aws.ToBool(page.IsTruncated) || len(page.Contents) == 0 {
+			break
+		}
+
+		// NextMarker is only returned when a delimiter is set, otherwise the last key is used as marker
+		marker = page.NextMarker
+		if marker == nil {
+			marker = page.Contents[len(page.Contents)-1].Key
+		}
 	}
 
 	return res, nil

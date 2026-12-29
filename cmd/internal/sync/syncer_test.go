@@ -14,10 +14,11 @@ import (
 	"testing"
 
 	"github.com/Masterminds/semver/v3"
-	"github.com/aws/aws-sdk-go/aws/request"
-	"github.com/aws/aws-sdk-go/awstesting/unit"
-	"github.com/aws/aws-sdk-go/service/s3"
-	"github.com/aws/aws-sdk-go/service/s3/s3manager"
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/feature/s3/transfermanager"
+	tmtypes "github.com/aws/aws-sdk-go-v2/feature/s3/transfermanager/types"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
+	s3types "github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
 	"github.com/metal-stack/metal-image-cache-sync/pkg/api"
@@ -108,42 +109,57 @@ func createTestDir(t *testing.T, fs afero.Fs, p string) {
 	require.NoError(t, fs.MkdirAll(p, 0755))
 }
 
-func dlLoggingSvc(data []byte) (*s3.S3, *[]string, *[]string) {
-	var m sync.Mutex
-	names := []string{}
-	ranges := []string{}
+type rangeServingClient struct {
+	mu     sync.Mutex
+	data   []byte
+	ranges []string
+}
 
-	svc := s3.New(unit.Session)
-	svc.Handlers.Send.Clear()
-	svc.Handlers.Send.PushBack(func(r *request.Request) {
-		m.Lock()
-		defer m.Unlock()
+func (c *rangeServingClient) Do(r *http.Request) (*http.Response, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 
-		names = append(names, r.Operation.Name)
-		ranges = append(ranges, *r.Params.(*s3.GetObjectInput).Range)
+	rng := r.Header.Get("Range")
+	c.ranges = append(c.ranges, rng)
 
-		rerng := regexp.MustCompile(`bytes=(\d+)-(\d+)`)
-		rng := rerng.FindStringSubmatch(r.HTTPRequest.Header.Get("Range"))
-		start, _ := strconv.ParseInt(rng[1], 10, 64)
-		fin, _ := strconv.ParseInt(rng[2], 10, 64)
-		fin++
+	m := regexp.MustCompile(`bytes=(\d+)-(\d+)`).FindStringSubmatch(rng)
+	if m == nil {
+		return nil, fmt.Errorf("unexpected range header %q", rng)
+	}
+	start, _ := strconv.ParseInt(m[1], 10, 64)
+	fin, _ := strconv.ParseInt(m[2], 10, 64)
+	fin++
 
-		if fin > int64(len(data)) {
-			fin = int64(len(data))
-		}
+	if fin > int64(len(c.data)) {
+		fin = int64(len(c.data))
+	}
 
-		bodyBytes := data[start:fin]
-		r.HTTPResponse = &http.Response{
-			StatusCode: 200,
-			Body:       io.NopCloser(bytes.NewReader(bodyBytes)),
-			Header:     http.Header{},
-		}
-		r.HTTPResponse.Header.Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d",
-			start, fin-1, len(data)))
-		r.HTTPResponse.Header.Set("Content-Length", fmt.Sprintf("%d", len(bodyBytes)))
+	bodyBytes := c.data[start:fin]
+	resp := &http.Response{
+		StatusCode:    http.StatusPartialContent,
+		Body:          io.NopCloser(bytes.NewReader(bodyBytes)),
+		Header:        http.Header{},
+		ContentLength: int64(len(bodyBytes)),
+		Request:       r,
+	}
+	resp.Header.Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, fin-1, len(c.data)))
+	resp.Header.Set("Content-Length", fmt.Sprintf("%d", len(bodyBytes)))
+
+	return resp, nil
+}
+
+func dlLoggingSvc(data []byte) *transfermanager.Client {
+	s3Client := s3.New(s3.Options{
+		BaseEndpoint: aws.String("http://localhost"),
+		Region:       "dummy",
+		Credentials:  aws.AnonymousCredentials{},
+		HTTPClient:   &rangeServingClient{data: data},
+		UsePathStyle: true,
 	})
 
-	return svc, &names, &ranges
+	return transfermanager.New(s3Client, func(o *transfermanager.Options) {
+		o.GetObjectType = tmtypes.GetObjectRanges
+	})
 }
 
 func TestSyncer_defineImageDiff(t *testing.T) {
@@ -246,7 +262,7 @@ func TestSyncer_defineImageDiff(t *testing.T) {
 					Version:    semver.MustParse("19.4.20201025"),
 					BucketKey:  "metal-os/master/ubuntu/19.4/20201025/img.tar.lz4",
 					BucketName: "metal-os",
-					MD5Ref: s3.Object{
+					MD5Ref: s3types.Object{
 						Key: new("metal-os/master/ubuntu/19.4/20201025/img.tar.lz4.md5"),
 					},
 				},
@@ -261,7 +277,7 @@ func TestSyncer_defineImageDiff(t *testing.T) {
 					Version:    semver.MustParse("19.4.20201025"),
 					BucketKey:  "metal-os/master/ubuntu/19.4/20201025/img.tar.lz4",
 					BucketName: "metal-os",
-					MD5Ref: s3.Object{
+					MD5Ref: s3types.Object{
 						Key: new("metal-os/master/ubuntu/19.4/20201025/img.tar.lz4.md5"),
 					},
 				},
@@ -284,7 +300,7 @@ func TestSyncer_defineImageDiff(t *testing.T) {
 					Version:    semver.MustParse("19.4.20201025"),
 					BucketKey:  "metal-os/master/ubuntu/19.4/20201025/img.tar.lz4",
 					BucketName: "metal-os",
-					MD5Ref: s3.Object{
+					MD5Ref: s3types.Object{
 						Key: new("metal-os/master/ubuntu/19.4/20201025/img.tar.lz4.md5"),
 					},
 				},
@@ -299,7 +315,7 @@ func TestSyncer_defineImageDiff(t *testing.T) {
 					Version:    semver.MustParse("19.4.20201025"),
 					BucketKey:  "metal-os/master/ubuntu/19.4/20201025/img.tar.lz4",
 					BucketName: "metal-os",
-					MD5Ref: s3.Object{
+					MD5Ref: s3types.Object{
 						Key: new("metal-os/master/ubuntu/19.4/20201025/img.tar.lz4.md5"),
 					},
 				},
@@ -321,8 +337,7 @@ func TestSyncer_defineImageDiff(t *testing.T) {
 				remoteChecksumFile = tt.remoteChecksumFile
 			}
 
-			s3Client, _, _ := dlLoggingSvc([]byte(remoteChecksumFile))
-			d := s3manager.NewDownloaderWithClient(s3Client)
+			d := dlLoggingSvc([]byte(remoteChecksumFile))
 			s := &Syncer{
 				logger: slog.Default(),
 				fs:     fs,
@@ -335,13 +350,13 @@ func TestSyncer_defineImageDiff(t *testing.T) {
 				t.Errorf("Syncer.defineImageDiff() error = %v, wantErr %v", err, tt.wantErr)
 				return
 			}
-			if diff := cmp.Diff(gotAdd, tt.add, protocmp.Transform(), cmpopts.IgnoreUnexported()); diff != "" {
+			if diff := cmp.Diff(gotAdd, tt.add, protocmp.Transform(), cmpopts.IgnoreUnexported(s3types.Object{})); diff != "" {
 				t.Errorf("Syncer.defineImageDiff() add diff = %v", diff)
 			}
-			if diff := cmp.Diff(gotKeep, tt.keep, protocmp.Transform(), cmpopts.IgnoreUnexported()); diff != "" {
+			if diff := cmp.Diff(gotKeep, tt.keep, protocmp.Transform(), cmpopts.IgnoreUnexported(s3types.Object{})); diff != "" {
 				t.Errorf("Syncer.defineImageDiff() keep diff = %v", diff)
 			}
-			if diff := cmp.Diff(gotRemove, tt.remove, protocmp.Transform()); diff != "" {
+			if diff := cmp.Diff(gotRemove, tt.remove, protocmp.Transform(), cmpopts.IgnoreUnexported(s3types.Object{})); diff != "" {
 				t.Errorf("Syncer.defineImageDiff() remove diff = %v", diff)
 			}
 		})
